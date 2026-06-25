@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Todo App</title>
+  <style>
+    body { font-family: sans-serif; max-width: 500px; margin: 40px auto; padding: 0 20px; }
+    input { width: 70%; padding: 8px; font-size: 14px; }
+    button { padding: 8px 16px; font-size: 14px; cursor: pointer; }
+    li { padding: 6px 0; display: flex; justify-content: space-between; }
+  </style>
+</head>
+<body>
+  <h1>My Todo List</h1>
+  <div>
+    <input id="taskInput" placeholder="Enter a task..." />
+    <button onclick="addTodo()">Add</button>
+  </div>
+  <ul id="todoList"></ul>
+
+  <script>
+    async function loadTodos() {
+      const res = await fetch('/api/todos');
+      const todos = await res.json();
+      const ul = document.getElementById('todoList');
+      ul.innerHTML = todos.map(t =>
+        `<li>${t.task} <button onclick="deleteTodo(${t.id})">Delete</button></li>`
+      ).join('');
+    }
+
+    async function addTodo() {
+      const task = document.getElementById('taskInput').value;
+      await fetch('/api/todos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task })
+      });
+      document.getElementById('taskInput').value = '';
+      loadTodos();
+    }
+
+    async function deleteTodo(id) {
+      await fetch(`/api/todos/${id}`, { method: 'DELETE' });
+      loadTodos();
+    }
+
+    loadTodos();
+  </script>
+</body>
+</html>

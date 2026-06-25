@@ -1,0 +1,164 @@
+name: Node.js Todo App CI/CD
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+
+  # ──────────────────────────────────────────
+  # JOB 1: Install deps and run all tests
+  # ──────────────────────────────────────────
+  test:
+    name: Install and test
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [18, 20]   # test on two Node versions simultaneously
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        # WHY: Every job gets a blank VM. This clones your repo into it.
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+        # WHY: Installs the specific Node version and caches node_modules
+        #      so subsequent runs don't re-download everything from npm.
+
+      - name: Install dependencies
+        run: npm ci
+        # WHY: npm ci is faster than npm install and uses exact locked versions.
+        #      Never use npm install in CI — it can silently upgrade packages.
+
+      - name: Run tests with coverage
+        run: npm test
+        # WHY: Runs Jest. If any test fails, the step exits with code 1,
+        #      the job fails, and the deploy job never runs.
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-node-${{ matrix.node-version }}
+          path: coverage/
+          retention-days: 5
+        # WHY: Saves the coverage HTML report so you can download and open
+        #      it from the GitHub Actions tab after the run.
+
+  # ──────────────────────────────────────────
+  # JOB 2: Build Docker image and run app
+  # ──────────────────────────────────────────
+  docker-build-and-test:
+    name: Docker build and smoke test
+    runs-on: ubuntu-latest
+    needs: test
+    # WHY needs: test? We only build Docker if all tests pass.
+    # No point building a broken image.
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          docker build -t node-todo-app:${{ github.sha }} .
+          echo "Image built with tag: ${{ github.sha }}"
+        # WHY github.sha? Every commit has a unique SHA.
+        # Tagging images with the SHA means you can trace exactly
+        # which code is running in any environment.
+
+      - name: Run container
+        run: |
+          docker run -d \
+            --name todo-container \
+            -p 3000:3000 \
+            node-todo-app:${{ github.sha }}
+          echo "Container started"
+        # WHY -d? Detached mode — runs in the background so
+        # the pipeline step can continue to the next step.
+
+      - name: Wait for app to start
+        run: |
+          echo "Waiting for app..."
+          for i in {1..15}; do
+            if curl -sf http://localhost:3000/health; then
+              echo "App is up!"
+              break
+            fi
+            echo "Attempt $i failed, retrying in 2s..."
+            sleep 2
+          done
+        # WHY a loop? Docker takes a second or two to start Node.
+        # Instead of a fixed sleep, we poll until it's actually ready.
+        # 15 attempts × 2 seconds = 30 second timeout.
+
+      - name: Smoke test - health endpoint
+        run: |
+          RESPONSE=$(curl -sf http://localhost:3000/health)
+          echo "Health response: $RESPONSE"
+          echo $RESPONSE | grep -q '"status":"ok"'
+          echo "Health check PASSED"
+
+      - name: Smoke test - GET todos returns JSON array
+        run: |
+          RESPONSE=$(curl -sf http://localhost:3000/api/todos)
+          echo "Todos response: $RESPONSE"
+          echo $RESPONSE | grep -q '\['
+          echo "GET /api/todos PASSED"
+
+      - name: Smoke test - POST creates a new todo
+        run: |
+          RESPONSE=$(curl -sf -X POST http://localhost:3000/api/todos \
+            -H "Content-Type: application/json" \
+            -d '{"task":"Created by pipeline smoke test"}')
+          echo "POST response: $RESPONSE"
+          echo $RESPONSE | grep -q "Created by pipeline smoke test"
+          echo "POST /api/todos PASSED"
+
+      - name: Smoke test - DELETE removes a todo
+        run: |
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+            -X DELETE http://localhost:3000/api/todos/2)
+          echo "DELETE status: $STATUS"
+          [ "$STATUS" = "200" ] && echo "DELETE PASSED"
+
+      - name: Print container logs (always, even on failure)
+        if: always()
+        run: docker logs todo-container
+        # WHY if: always()? Even if the smoke tests above fail,
+        # we still want to see what the app printed — crucial for debugging.
+
+      - name: Show Docker image size
+        run: |
+          docker images node-todo-app:${{ github.sha }} \
+            --format "Image size: {{.Size}}"
+
+  # ──────────────────────────────────────────
+  # JOB 3: Summary (only on main branch push)
+  # ──────────────────────────────────────────
+  summary:
+    name: Pipeline summary
+    runs-on: ubuntu-latest
+    needs: [test, docker-build-and-test]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # WHY this condition? This summary job only runs when someone
+    # pushes directly to main (not on PRs).
+
+    steps:
+      - name: Print success summary
+        run: |
+          echo "============================================"
+          echo "  Pipeline completed successfully!"
+          echo "============================================"
+          echo "  Commit : ${{ github.sha }}"
+          echo "  Author : ${{ github.actor }}"
+          echo "  Branch : ${{ github.ref_name }}"
+          echo "  Tested on Node 18 and Node 20"
+          echo "  Docker image built and smoke tested"
+          echo "============================================"
